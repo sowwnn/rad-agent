@@ -25,14 +25,16 @@ from app.runtime.finding_table import Finding, FindingTable
 from app.runtime.routing import ROUTE_BY_KEY
 
 # Classifier probability thresholds.
-# CT-CLIP is a strong prior: raise CONFLICT_LOW so more VQA positives get challenged,
-# and lower CONFLICT_HIGH so more VQA negatives get challenged when clf is confident.
-CONFLICT_LOW = 0.15   # clf < 0.15 but VQA positive → flag (was 0.05)
-CONFLICT_HIGH = 0.65  # clf > 0.65 but VQA negative → flag (was 0.70)
+# CT-CLIP is miscalibrated per-class (under-rates lung nodule, over-rates
+# consolidation/cardiomegaly), so the aggressive gate it once drove hurt both
+# precision and recall vs the no-veto RUN1 baseline. Reverted to RUN1 behaviour:
+# treat the classifier as a soft cross-check, not a hard gate on VQA positives.
+CONFLICT_LOW = 0.05   # clf < 0.05 but VQA positive → flag (RUN1 value; was raised to 0.15)
+CONFLICT_HIGH = 0.70  # clf > 0.70 but VQA negative → flag (RUN1 value; was lowered to 0.65)
 
-# Hard veto: when classifier is essentially zero the finding is almost certainly absent.
-# A single 2D slice read cannot override this signal.
-CLF_HARD_VETO = 0.08  # if clf < this and VQA positive → force negative (not uncertain)
+# Hard veto disabled: a near-zero (miscalibrated) classifier prob must not force a
+# VQA positive to negative. 0.0 means the veto branch never fires.
+CLF_HARD_VETO = 0.0   # was 0.08 — disabled to stop killing true positives
 
 # All diseases use classifier as a real signal.
 # The split now only determines whether clf-veto fires (2D) or uncertainty fires (3D).
