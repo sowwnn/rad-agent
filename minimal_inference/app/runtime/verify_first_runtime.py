@@ -206,6 +206,64 @@ def _build_prompt_with_prior(cluster_id: str, clf_probs: dict[str, float]) -> st
     return base + "\n".join(prior_lines)
 
 
+async def _run_2d_cluster(
+    cluster_id: str,
+    ct_path: str,
+    table: FindingTable,
+    vqa: SliceVQA,
+    tmp_dir: Path,
+    call_counter: list[int],
+) -> None:
+    """Run one 2D cluster: slice_vqa (image-based observations) → update table."""
+    cdef = CLUSTER_DEFS[cluster_id]
+    clf_probs = {k: table[k].classifier_prob for k in cdef.disease_keys}
+
+    # ── Call 1: slice VQA (image-based observations) ─────────────────────────────
+    prompt = _build_prompt_with_prior(cluster_id, clf_probs)
+    z_indices = select_slices(ct_path, cdef)
+    png_paths = extract_windowed_pngs(ct_path, z_indices, cdef.window, tmp_dir / cluster_id)
+
+    call_counter[0] += 1
+    call_id = f"{cluster_id}_slice_vqa_{call_counter[0]:04d}"
+
+    raw_output = await asyncio.get_event_loop().run_in_executor(
+        None, vqa.run, png_paths, prompt
+    )
+    vqa_parsed = parse_cluster_response(cluster_id, raw_output)
+
+    # ── Write to table ─────────────────────────────────────────────────────────────
+    prompt_hash = hashlib.sha256(prompt.encode()).hexdigest()[:16]
+    for key in cdef.disease_keys:
+        entry = vqa_parsed.get(key)
+        status = "negative"
+        evidence = "not identified"
+        confidence = 0.5
+        if entry:
+            status = "positive" if entry["present"] else "negative"
+            evidence = entry["evidence"] or ("present" if entry["present"] else "not identified")
+            confidence = entry["confidence"]
+
+        trace = Trace(
+            tool="slice_vqa",
+            cluster=cluster_id,
+            window=cdef.window,
+            slice_indices=z_indices,
+            image_refs=png_paths,
+            raw_output=raw_output,
+            model=vqa._model,
+            tool_call_id=call_id,
+            prompt_hash=prompt_hash,
+        )
+        table.update_from_vqa(
+            key,
+            status=status,
+            evidence=evidence,
+            confidence=confidence,
+            source="slice_vqa",
+            trace=trace,
+        )
+
+
 # ── 3D branch: CT-Chat via MCP ────────────────────────────────────────────────────
 
 async def _run_3d_cluster(
