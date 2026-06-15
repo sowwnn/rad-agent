@@ -862,7 +862,7 @@ async def run_verify_first(
         # Stage 1a: C1 first (no prior cross-cluster context), 3D + draft start concurrently.
         tasks_3d = [
             asyncio.create_task(
-                _run_3d_dual_cluster(cid, ct_path, table, vqa, mcp_client, tmp_dir, call_counter)
+                _run_3d_cluster(cid, ct_path, table, mcp_client, call_counter)
             )
             for cid in ("C4", "C5", "C6")
         ]
