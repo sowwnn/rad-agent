@@ -84,14 +84,14 @@ async def write_report(table: FindingTable, extra_draft: str = "") -> str:
     try:
         client = genai.Client(api_key=api_key)
         response = client.models.generate_content(
-            model=os.environ.get("GEMINI_MODEL", "gemini-2.5-pro"),
+            model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
             contents=[
                 types.Part.from_text(text=_SYSTEM_PROMPT),
                 types.Part.from_text(text=user_prompt),
             ],
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
-                temperature=0.0,
+                temperature=0.2,
                 max_output_tokens=2048,
             ),
         )
@@ -134,22 +134,14 @@ def _fallback_report(table: FindingTable) -> str:
     if not positives and not uncertains:
         lines.append("No significant acute cardiopulmonary findings identified.")
 
-    lines += ["", "IMPRESSION:"]
-    if positives or uncertains:
-        labels = [f.canonical_label for f in positives]
-        if uncertains:
-            labels += [f"possible {f.canonical_label}" for f in uncertains]
-        if len(labels) == 1:
-            impression = f"{labels[0]} identified. Clinical correlation recommended."
-        elif len(labels) <= 4:
-            impression = f"{', '.join(labels[:-1])} and {labels[-1]} identified. Clinical correlation recommended."
-        else:
-            impression = (
-                f"Multiple findings identified including {labels[0]}, {labels[1]}, "
-                f"and {len(labels) - 2} additional abnormalit{'y' if len(labels) - 2 == 1 else 'ies'}. "
-                "Clinical correlation recommended."
-            )
-        lines.append(impression)
-    else:
-        lines.append("No significant acute cardiopulmonary findings identified.")
+    lines += [
+        "",
+        "IMPRESSION:",
+        (
+            f"{len(positives)} positive finding(s), {len(uncertains)} uncertain finding(s). "
+            "Clinical correlation recommended."
+        )
+        if (positives or uncertains)
+        else "No significant findings.",
+    ]
     return "\n".join(lines)

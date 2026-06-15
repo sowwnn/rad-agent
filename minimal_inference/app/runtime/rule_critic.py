@@ -24,27 +24,19 @@ import os
 from app.runtime.finding_table import Finding, FindingTable
 from app.runtime.routing import ROUTE_BY_KEY
 
-# Classifier probability thresholds.
-# CT-CLIP is miscalibrated per-class (under-rates lung nodule, over-rates
-# consolidation/cardiomegaly), so the aggressive gate it once drove hurt both
-# precision and recall vs the no-veto RUN1 baseline. Reverted to RUN1 behaviour:
-# treat the classifier as a soft cross-check, not a hard gate on VQA positives.
-CONFLICT_LOW = 0.05   # clf < 0.05 but VQA positive → flag (RUN1 value; was raised to 0.15)
-CONFLICT_HIGH = 0.70  # clf > 0.70 but VQA negative → flag (RUN1 value; was lowered to 0.65)
+# Classifier probability thresholds (mirrors the gate in old agent_runtime).
+CONFLICT_LOW = 0.05   # classifier says very unlikely but VQA positive → conflict
+CONFLICT_HIGH = 0.70  # classifier says very likely but VQA negative → conflict
 
-# Hard veto disabled: a near-zero (miscalibrated) classifier prob must not force a
-# VQA positive to negative. 0.0 means the veto branch never fires.
-CLF_HARD_VETO = 0.0   # was 0.08 — disabled to stop killing true positives
-
-# All diseases use classifier as a real signal.
-# The split now only determines whether clf-veto fires (2D) or uncertainty fires (3D).
-_2D_BRANCH = {
+# Pathologies where the 2D slice VQA is trusted over the classifier when they conflict.
+_2D_TRUSTED = {
     "pleural_effusion", "pericardial_effusion", "consolidation",
     "lung_opacity", "atelectasis", "emphysema", "mosaic_attenuation_pattern",
     "interlobular_septal_thickening", "arterial_wall_calcification",
     "coronary_artery_wall_calcification", "medical_material",
 }
-_3D_BRANCH = {
+# 3D-native: trust classifier / ct_vqa over 2D slice impression.
+_3D_TRUSTED = {
     "lung_nodule", "lymphadenopathy", "cardiomegaly", "hiatal_hernia",
     "bronchiectasis", "peribronchial_thickening", "pulmonary_fibrotic_sequela",
 }
@@ -57,31 +49,29 @@ def rule_critic(table: FindingTable) -> FindingTable:
     for f in table.all():
         f.conflict_flag = False  # reset before re-checking
 
-        if f.source == "arbitrated":
-            if f.status == "uncertain":
-                f.conflict_flag = True
-            elif f.classifier_prob < CONFLICT_LOW and f.status == "positive":
-                f.conflict_flag = True
-            elif f.classifier_prob > CONFLICT_HIGH and f.status == "negative":
-                f.conflict_flag = True
-            continue
-
         # Rule 1: positive but no evidence text
         if f.status == "positive" and not f.evidence.strip():
             f.conflict_flag = True
             continue
 
-        # Rule 2: classifier prob low but VQA says positive
-        if f.classifier_prob < CONFLICT_LOW and f.status == "positive":
+        # Rule 2: classifier prob very low but VQA says positive
+        if (
+            f.classifier_prob > 0.0
+            and f.classifier_prob < CONFLICT_LOW
+            and f.status == "positive"
+        ):
             f.conflict_flag = True
             continue
 
-        # Rule 3: classifier prob high but VQA says negative
-        if f.classifier_prob > CONFLICT_HIGH and f.status == "negative":
+        # Rule 3: classifier prob very high but VQA says negative
+        if (
+            f.classifier_prob > CONFLICT_HIGH
+            and f.status == "negative"
+        ):
             f.conflict_flag = True
             continue
 
-        # Rule 4: tool reported but status still unverified
+        # Rule 4: tool reported but status still unverified (shouldn't happen in normal flow)
         if f.trace.tool != "none" and f.status == "unverified":
             f.conflict_flag = True
 
@@ -91,24 +81,18 @@ def rule_critic(table: FindingTable) -> FindingTable:
 # ── Stage 7b ───────────────────────────────────────────────────────────────────────
 
 def resolve_conflicts(table: FindingTable) -> FindingTable:
-    """Apply deterministic resolution of flagged conflicts. Returns same table.
+    """Apply deterministic routing-aware resolution. Returns same table.
 
-    Resolution priority (strongest → weakest signal):
-    1. clf < CLF_HARD_VETO + VQA positive  → force negative (hard veto, both branches)
-    2. clf < CONFLICT_LOW + VQA positive   → uncertain (soft veto)
-    3. clf > CONFLICT_HIGH + VQA negative  → uncertain (missed finding candidate)
-    4. Arbitrated uncertain                → leave for global_review
+    Conflict cases:
+    - 2D-friendly diseases: trust slice_vqa → clear flag, keep VQA status.
+    - 3D diseases: trust ct_vqa / classifier → update to classifier signal or uncertain.
+    - Cannot resolve → leave status="uncertain", keep flag for 7c.
     """
     for f in table.all():
         if not f.conflict_flag:
             continue
 
-        if f.source == "arbitrated":
-            # Leave arbitrated uncertain findings for global_review (stage 7c).
-            f.conflict_flag = False
-            continue
-
-        # No evidence → uncertain regardless of classifier.
+        # Rule 1 flag (no evidence) always goes to uncertain — nothing to resolve.
         if f.status == "positive" and not f.evidence.strip():
             f.status = "uncertain"
             continue
@@ -118,59 +102,23 @@ def resolve_conflicts(table: FindingTable) -> FindingTable:
         vqa_positive = f.status == "positive"
         vqa_negative = f.status == "negative"
 
-        # Hard veto: classifier near-zero beats any single-pass VQA read.
-        if vqa_positive and prob < CLF_HARD_VETO:
-            f.status = "negative"
-            f.evidence = f"Classifier probability near-zero ({prob:.3f}); overriding VQA positive."
-            f.conflict_flag = False
-            continue
+        if key in _2D_TRUSTED:
+            # Trust the slice_vqa result; classifier disagreement is noise for 2D findings.
+            f.conflict_flag = False  # resolved — keep current VQA status
 
-        if key in _2D_BRANCH:
-            if vqa_positive and prob < CONFLICT_LOW:
-                # Classifier disagrees but not at hard-veto level → uncertain.
+        elif key in _3D_TRUSTED:
+            if vqa_negative and prob > CONFLICT_HIGH:
+                # Classifier strongly positive but ct_vqa said no → uncertain
                 f.status = "uncertain"
-            elif vqa_negative and prob > CONFLICT_HIGH:
-                # Classifier says present but VQA missed it → uncertain.
+            elif vqa_positive and prob < CONFLICT_LOW:
+                # ct_vqa positive but classifier very sure it's absent → uncertain
                 f.status = "uncertain"
             else:
-                f.conflict_flag = False
-
-        elif key in _3D_BRANCH:
-            if vqa_positive and prob < CONFLICT_LOW:
-                f.status = "uncertain"
-            elif vqa_negative and prob > CONFLICT_HIGH:
-                f.status = "uncertain"
-            else:
-                f.conflict_flag = False
+                f.conflict_flag = False  # minor disagreement, keep ct_vqa
 
         else:
+            # Fallback: unresolvable → uncertain
             f.status = "uncertain"
-
-    return table
-
-
-def cross_cluster_consistency(table: FindingTable) -> FindingTable:
-    """Flag cross-cluster contradictions where one finding implies another.
-
-    Example: atelectasis caused by pleural effusion in C1, but C2 says no effusion.
-    Rather than overriding C2, we mark the conflicting finding as uncertain so
-    global_review or the report writer can handle it conservatively.
-    """
-    atelectasis = table["atelectasis"]
-    pleural = table["pleural_effusion"]
-
-    # If atelectasis evidence mentions pleural effusion but C2 says negative, flag it.
-    if (
-        atelectasis.status == "positive"
-        and pleural.status == "negative"
-        and "pleural effusion" in atelectasis.evidence.lower()
-    ):
-        pleural.status = "uncertain"
-        pleural.conflict_flag = True
-        pleural.evidence = (
-            f"C1 atelectasis evidence implies pleural effusion; C2 said absent — needs review. "
-            f"[C1 evidence: {atelectasis.evidence}]"
-        )
 
     return table
 
@@ -222,7 +170,7 @@ async def global_review(table: FindingTable) -> list[str]:
     try:
         client = genai.Client(api_key=api_key)
         response = client.models.generate_content(
-            model=os.environ.get("GEMINI_MODEL", "gemini-2.5-pro"),
+            model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
             contents=[
                 types.Part.from_text(text=_REVIEW_SYSTEM),
                 types.Part.from_text(text=prompt),

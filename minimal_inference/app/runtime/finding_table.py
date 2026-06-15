@@ -68,33 +68,25 @@ class Finding:
     trace: Trace = field(default_factory=lambda: Trace("none", "", "", [], [], ""))
 
     def as_dict(self) -> dict[str, Any]:
-        clf = round(self.classifier_prob, 3)
-        if clf < 0.10:
-            clf_tier = "very_low"
-        elif clf < 0.30:
-            clf_tier = "low"
-        elif clf < 0.55:
-            clf_tier = "borderline"
-        elif clf < 0.70:
-            clf_tier = "moderate"
-        else:
-            clf_tier = "high"
-
         return {
             "disease_key": self.disease_key,
             "canonical_label": self.canonical_label,
             "status": self.status,
             "source": self.source,
             "evidence": self.evidence,
-            "confidence": round(self.confidence, 2),
-            "clf_prior": {"prob": clf, "tier": clf_tier},
-            "conflict": self.conflict_flag,
+            "confidence": round(self.confidence, 4),
+            "classifier_prob": round(self.classifier_prob, 4),
+            "conflict_flag": self.conflict_flag,
             "trace": {
                 "tool_call_id": self.trace.tool_call_id,
                 "tool": self.trace.tool,
+                "model": self.trace.model,
                 "cluster": self.trace.cluster,
                 "window": self.trace.window,
                 "slice_indices": self.trace.slice_indices,
+                "image_refs": self.trace.image_refs,
+                "segmentation_ref": self.trace.segmentation_ref,
+                "raw_output": self.trace.raw_output,
                 "prompt_hash": self.trace.prompt_hash,
             },
         }
@@ -161,22 +153,11 @@ class FindingTable:
         lines: list[str] = []
         for f in self.all():
             flag = " [CONFLICT]" if f.conflict_flag else ""
-            clf = f.classifier_prob
-            if clf < 0.10:
-                clf_hint = "very_low"
-            elif clf < 0.30:
-                clf_hint = "low"
-            elif clf < 0.55:
-                clf_hint = "borderline"
-            elif clf < 0.70:
-                clf_hint = "moderate"
-            else:
-                clf_hint = "high"
             lines.append(
                 f"- {f.canonical_label}: {f.status}{flag}"
                 + (f" | evidence: {f.evidence}" if f.evidence else "")
-                + f" | clf={clf:.2f}({clf_hint})"
-                + (f" | vqa_conf={f.confidence:.2f}" if f.confidence else "")
+                + (f" | conf={f.confidence:.2f}" if f.confidence else "")
+                + (f" | clf_prob={f.classifier_prob:.2f}" if f.classifier_prob else "")
             )
         return "\n".join(lines)
 

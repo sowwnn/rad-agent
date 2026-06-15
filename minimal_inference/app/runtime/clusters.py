@@ -54,7 +54,6 @@ CLUSTER_DEFS: dict[str, ClusterDef] = {
         disease_keys=(
             "consolidation", "lung_opacity", "atelectasis",
             "emphysema", "mosaic_attenuation_pattern", "interlobular_septal_thickening",
-            "pneumothorax",
         ),
     ),
     "C2": ClusterDef(
@@ -75,7 +74,6 @@ CLUSTER_DEFS: dict[str, ClusterDef] = {
             "arterial_wall_calcification", "coronary_artery_wall_calcification", "medical_material",
         ),
     ),
-    # ── 3D clusters (CT-Chat full-volume) ────────────────────────────────────────
     "C4": ClusterDef(
         cluster_id="C4",
         branch="3d",
@@ -100,31 +98,6 @@ CLUSTER_DEFS: dict[str, ClusterDef] = {
         slice_strategy="volume",
         disease_keys=("bronchiectasis", "peribronchial_thickening", "pulmonary_fibrotic_sequela"),
     ),
-    # ── 2D companions for C4-C6 (used by dual-mode arbitration) ─────────────────
-    "C4_2D": ClusterDef(
-        cluster_id="C4_2D",
-        branch="2d",
-        window="lung",
-        n_slices=6,
-        slice_strategy="equidistant",
-        disease_keys=("lung_nodule", "lymphadenopathy"),
-    ),
-    "C5_2D": ClusterDef(
-        cluster_id="C5_2D",
-        branch="2d",
-        window="mediastinal",
-        n_slices=4,
-        slice_strategy="aorta_cardiac",  # covers cardiac + lower chest for hiatal hernia
-        disease_keys=("cardiomegaly", "hiatal_hernia"),
-    ),
-    "C6_2D": ClusterDef(
-        cluster_id="C6_2D",
-        branch="2d",
-        window="lung",
-        n_slices=6,
-        slice_strategy="equidistant",
-        disease_keys=("bronchiectasis", "peribronchial_thickening", "pulmonary_fibrotic_sequela"),
-    ),
 }
 
 
@@ -147,11 +120,9 @@ def select_slices(ct_path: str, cluster: ClusterDef) -> list[int]:
         return [int((i / (n + 1)) * n_z) for i in range(1, n + 1)]
 
     elif strategy == "lower_third":
-        # Pleural / pericardial effusion: cover lower half to capture dependent fluid.
-        # Using 5%-60% avoids diaphragm artifacts at the very bottom while still
-        # covering the mid-chest where large effusions are most visible.
-        start = int(n_z * 0.05)
-        end = int(n_z * 0.60)
+        # Pleural / pericardial effusion: dependent slices (lower 1/3)
+        start = int(n_z * 0.05)     # avoid very bottom (diaphragm artifact)
+        end = int(n_z * 0.40)
         return [int(start + (i / (n + 1)) * (end - start)) for i in range(1, n + 1)]
 
     elif strategy == "aorta_cardiac":
@@ -210,211 +181,89 @@ def extract_windowed_pngs(
 
 # ── Prompt generation ─────────────────────────────────────────────────────────────
 
-_CONFIDENCE_GUIDE = (
-    "CONFIDENCE: reflects certainty of your decision (present OR absent).\n"
-    "  0.95 = unmistakably clear  |  0.80 = confident (typical)  "
-    "|  0.65 = probable but ambiguous  |  0.50 = genuine 50/50 toss-up (rare)\n"
-    "A clearly normal scan should score ≥ 0.80, NOT 0.50. Use 0.50 only when truly undecidable."
-)
-
 _C1_PROMPT = (
     "You are an expert radiologist. Examine these chest CT axial slices (lung window).\n"
     "For EACH finding below, determine if it is PRESENT or ABSENT based ONLY on what is "
-    "directly visible in the provided images.\n\n"
-    "DEFINITIONS (use these strictly):\n"
-    "- consolidation: homogeneous airspace opacity obscuring vessels/bronchi (NOT ground-glass).\n"
-    "- lung_opacity: ground-glass opacity — hazy increased attenuation, vessels still visible.\n"
-    "- atelectasis: volume loss with linear/plate-like or lobar collapse, pleural-based densities.\n"
-    "- emphysema: areas of abnormally LOW attenuation with destroyed walls or bullae.\n"
-    "- mosaic_attenuation_pattern: geographic regions of alternating high/low attenuation, distinct borders.\n"
-    "- interlobular_septal_thickening: thickened lines forming polygonal patterns (Kerley B lines).\n"
-    "- pneumothorax: air in the pleural space — absence of lung markings peripheral to a visible pleural line.\n\n"
-    "IMPORTANT: Be conservative. Only mark present=true when the finding is clearly and "
-    "unambiguously visible. If borderline, prefer present=false.\n\n"
-    + _CONFIDENCE_GUIDE + "\n\n"
-    "Return ONLY this JSON object (no markdown, no code fences, no text outside the JSON):\n"
+    "visible in the provided images. Do NOT infer, assume, or use prior knowledge beyond "
+    "what you can directly see.\n\n"
+    "Return ONLY this JSON object (no markdown, no commentary):\n"
     "{\n"
-    '  "consolidation":               {"present": true/false, "evidence": "<one sentence describing what you see>", "confidence": 0.0-1.0},\n'
+    '  "consolidation":               {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0},\n'
     '  "lung_opacity":                {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0},\n'
     '  "atelectasis":                 {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0},\n'
     '  "emphysema":                   {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0},\n'
     '  "mosaic_attenuation_pattern":  {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0},\n'
-    '  "interlobular_septal_thickening": {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0},\n'
-    '  "pneumothorax":                {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0}\n'
+    '  "interlobular_septal_thickening": {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0}\n'
     "}\n"
-    'If absent, set evidence to "not identified".'
+    "Evidence must describe what you see (or explicitly state 'not identified'). "
+    "Confidence 0=very uncertain, 1=very certain."
 )
 
 _C2_PROMPT = (
     "You are an expert radiologist. Examine these chest CT axial slices (mediastinal window, "
     "lower chest / cardiac level).\n"
     "For EACH finding below, determine if it is PRESENT or ABSENT based ONLY on what is "
-    "directly visible in the provided images.\n\n"
-    "DEFINITIONS:\n"
-    "- pleural_effusion: dependent crescentic hypodense (fluid) collection in the pleural space. "
-    "A thin rim ≥ a few mm is sufficient. Note: normal dependent layering of atelectasis is NOT effusion.\n"
-    "- pericardial_effusion: fluid collection surrounding the cardiac silhouette within the pericardial sac. "
-    "Must be clearly circumferential or at least focal hypodense fluid around the heart — "
-    "do NOT confuse with normal pericardial fat.\n\n"
-    "IMPORTANT: Be conservative. Only mark present=true when clearly visible. "
-    "If borderline, prefer present=false.\n\n"
-    + _CONFIDENCE_GUIDE + "\n\n"
-    "Return ONLY this JSON object (no markdown, no code fences, no text outside the JSON):\n"
+    "visible in the provided images.\n\n"
+    "Return ONLY this JSON object:\n"
     "{\n"
     '  "pleural_effusion":    {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0},\n'
     '  "pericardial_effusion": {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0}\n'
     "}\n"
-    'If absent, set evidence to "not identified".'
+    "For pleural effusion: look for dependent crescentic hypodense collections. "
+    "For pericardial effusion: look for fluid surrounding the cardiac silhouette. "
+    "Evidence must describe what you see."
 )
 
 _C3_PROMPT = (
     "You are an expert radiologist. Examine these chest CT axial slices (mediastinal window, "
     "aortic arch and cardiac level).\n"
     "For EACH finding below, determine if it is PRESENT or ABSENT based ONLY on what is "
-    "directly visible in the provided images.\n\n"
-    "DEFINITIONS:\n"
-    "- arterial_wall_calcification: dense (bright white) linear or arc-shaped foci along the "
-    "wall of the aorta or other major vessels (not coronary arteries). Atherosclerotic calcification.\n"
-    "- coronary_artery_wall_calcification: bright punctate or arc-shaped calcific foci specifically "
-    "along the coronary artery course (LAD, RCA, LCX). Distinguished from aortic calcification by location.\n"
-    "- medical_material: any clearly artificial implanted object — surgical clips, lines, tubes, "
-    "pacemaker leads, stents, ports, wires. Must be clearly hardware, not a vessel or bone.\n\n"
-    "IMPORTANT: Be conservative. Only mark present=true when the finding is clearly and "
-    "unambiguously visible. If borderline, prefer present=false.\n\n"
-    + _CONFIDENCE_GUIDE + "\n\n"
-    "Return ONLY this JSON object (no markdown, no code fences, no text outside the JSON):\n"
+    "visible in the provided images.\n\n"
+    "Return ONLY this JSON object:\n"
     "{\n"
     '  "arterial_wall_calcification":           {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0},\n'
     '  "coronary_artery_wall_calcification":    {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0},\n'
     '  "medical_material":                      {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0}\n'
     "}\n"
-    'If absent, set evidence to "not identified".'
+    "For arterial calcification: dense linear/arc foci along aortic or major vessel walls. "
+    "For coronary calcification: bright foci along coronary artery course. "
+    "For medical material: any implanted device (lines, tubes, pacemaker, clips, stents, ports). "
+    "Evidence must describe what you see."
 )
 
 _C4_PROMPT = (
-    "Examine this chest CT volume and assess the following findings.\n"
-    "Most chest CTs are normal — do NOT assume findings are present.\n\n"
-    "1. lung_nodule: Look for any discrete rounded/oval opacity (focal lung lesion).\n"
-    "   - Check all lobes systematically: upper lobes (common site), middle lobe / lingula, lower lobes.\n"
-    "   - Solid, part-solid, and pure ground-glass lesions all count.\n"
-    "   - Size does NOT matter: a focal lesion > 3 cm (a 'mass') still counts as present here.\n"
-    "   - Do NOT count: vessels on end (lack of branching on adjacent slices), mucus plugs in airways.\n"
-    "   State present=true ONLY if a nodule is clearly visible; otherwise present=false.\n\n"
-    "2. lymphadenopathy: Actively inspect EACH of these stations:\n"
-    "   - Paratracheal (right: stations 2R, 4R; left: 2L, 4L)\n"
-    "   - Subcarinal (station 7: below the carina)\n"
-    "   - Hilar (stations 10R, 10L: adjacent to mainstem bronchi)\n"
-    "   - Aortopulmonary window (station 5)\n"
-    "   A node is enlarged when its SHORT-AXIS diameter clearly exceeds 1 cm.\n"
-    "   State present=true if ANY single station has a clearly enlarged node; otherwise present=false.\n\n"
-    "Return ONLY this JSON (no markdown):\n"
+    "Analyze this chest CT volume. Answer:\n"
+    "1. Are there any lung nodules? If yes, describe location and approximate size.\n"
+    "2. Is there lymphadenopathy (enlarged lymph nodes >1 cm short axis)? If yes, describe location.\n"
+    "Return ONLY this JSON:\n"
     "{\n"
-    '  "lung_nodule":     {"present": true/false, "evidence": "<location + size or \'not identified\'>", "confidence": 0.0-1.0},\n'
-    '  "lymphadenopathy": {"present": true/false, "evidence": "<station + size or \'not identified\'>", "confidence": 0.0-1.0}\n'
+    '  "lung_nodule":       {"present": true/false, "evidence": "<description or \'not identified\'>", "confidence": 0.0-1.0},\n'
+    '  "lymphadenopathy":   {"present": true/false, "evidence": "<description or \'not identified\'>", "confidence": 0.0-1.0}\n'
     "}"
 )
 
 _C5_PROMPT = (
-    "Examine this chest CT volume and assess the following findings.\n"
-    "Most chest CTs are normal — do NOT assume findings are present.\n\n"
-    "1. cardiomegaly: On axial slices, the heart should not occupy more than half the transverse\n"
-    "   thoracic diameter. State present=true ONLY when the cardiac silhouette clearly exceeds this;\n"
-    "   otherwise present=false.\n\n"
-    "2. hiatal_hernia: Hiatal hernias are COMMON — actively look for them.\n"
-    "   Check the region BEHIND the heart and ABOVE the diaphragm (posterior mediastinum at the\n"
-    "   level of the esophageal hiatus). ANY of these appearances counts:\n"
-    "   - Gas-containing structure (stomach/bowel) in the posterior mediastinum\n"
-    "   - Fluid-filled stomach above the diaphragm\n"
-    "   - Soft-tissue/fat herniation through the hiatus (paraesophageal type)\n"
-    "   - Small sliding hernia: cardia/fundus above the diaphragmatic crura\n"
-    "   IMPORTANT: Do not require a large or obvious hernia — even a small hiatal hernia counts.\n"
-    "   State present=true if any herniated structure is visible; otherwise present=false.\n\n"
-    "Return ONLY this JSON (no markdown):\n"
+    "Analyze this chest CT volume. Answer:\n"
+    "1. Is the heart enlarged (cardiomegaly)? Assess cardiac size relative to thoracic diameter.\n"
+    "2. Is there a hiatal hernia (gastric fundus or bowel herniating through the esophageal hiatus)?\n"
+    "Return ONLY this JSON:\n"
     "{\n"
-    '  "cardiomegaly":  {"present": true/false, "evidence": "<cardiac width vs thorax or \'not identified\'>", "confidence": 0.0-1.0},\n'
-    '  "hiatal_hernia": {"present": true/false, "evidence": "<type + location or \'not identified\'>", "confidence": 0.0-1.0}\n'
+    '  "cardiomegaly":   {"present": true/false, "evidence": "<description or \'not identified\'>", "confidence": 0.0-1.0},\n'
+    '  "hiatal_hernia":  {"present": true/false, "evidence": "<description or \'not identified\'>", "confidence": 0.0-1.0}\n'
     "}"
 )
 
 _C6_PROMPT = (
-    "Examine this chest CT volume and assess the following findings.\n"
-    "Most chest CTs are normal — do NOT assume findings are present.\n\n"
-    "1. bronchiectasis: Assess bronchial caliber throughout the lungs. "
-    "State present=true ONLY if airways are clearly wider than their accompanying pulmonary artery or show cystic dilation; otherwise present=false.\n"
-    "2. peribronchial_thickening: Assess bronchial wall thickness. "
-    "State present=true ONLY if walls are clearly and abnormally thickened beyond normal; otherwise present=false.\n"
-    "3. pulmonary_fibrotic_sequela: Assess lung architecture for fibrosis. "
-    "State present=true ONLY if there is clear reticulation, honeycombing, or traction bronchiectasis; otherwise present=false.\n\n"
-    "Return ONLY this JSON (no markdown):\n"
+    "Analyze this chest CT volume. Answer:\n"
+    "1. Is there bronchiectasis (irreversible airway dilation, signet ring sign)?\n"
+    "2. Is there peribronchial thickening (thickened bronchial walls)?\n"
+    "3. Are there pulmonary fibrotic sequelae (reticulation, traction bronchiectasis, honeycombing, subpleural fibrosis)?\n"
+    "Return ONLY this JSON:\n"
     "{\n"
-    '  "bronchiectasis":             {"present": true/false, "evidence": "<one sentence — if absent write: not identified>", "confidence": 0.0-1.0},\n'
-    '  "peribronchial_thickening":   {"present": true/false, "evidence": "<one sentence — if absent write: not identified>", "confidence": 0.0-1.0},\n'
-    '  "pulmonary_fibrotic_sequela": {"present": true/false, "evidence": "<one sentence — if absent write: not identified>", "confidence": 0.0-1.0}\n'
+    '  "bronchiectasis":             {"present": true/false, "evidence": "<description or \'not identified\'>", "confidence": 0.0-1.0},\n'
+    '  "peribronchial_thickening":   {"present": true/false, "evidence": "<description or \'not identified\'>", "confidence": 0.0-1.0},\n'
+    '  "pulmonary_fibrotic_sequela": {"present": true/false, "evidence": "<description or \'not identified\'>", "confidence": 0.0-1.0}\n'
     "}"
-)
-
-_C4_2D_PROMPT = (
-    "You are an expert radiologist. Examine these chest CT axial slices (lung window).\n"
-    "For EACH finding below, determine if it is PRESENT or ABSENT based ONLY on what is "
-    "directly visible in the provided images.\n\n"
-    "DEFINITIONS:\n"
-    "- lung_nodule: any discrete rounded or oval opacity (focal lung lesion), clearly separated "
-    "from adjacent structures. Solid, part-solid, or ground-glass, not an artifact. Size does NOT "
-    "matter — a focal lesion > 3 cm (a 'mass') still counts as present.\n"
-    "- lymphadenopathy: enlarged lymph nodes visible as soft-tissue masses in the mediastinum "
-    "or hilar regions. On lung window, they appear as dense rounded structures at mediastinal "
-    "or hilar locations.\n\n"
-    "IMPORTANT: Be conservative. Only mark present=true when the finding is clearly and "
-    "unambiguously visible. If borderline, prefer present=false.\n\n"
-    + _CONFIDENCE_GUIDE + "\n\n"
-    "Return ONLY this JSON (no markdown, no code fences):\n"
-    "{\n"
-    '  "lung_nodule":     {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0},\n'
-    '  "lymphadenopathy": {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0}\n'
-    '}\nIf absent, set evidence to "not identified".'
-)
-
-_C5_2D_PROMPT = (
-    "You are an expert radiologist. Examine these chest CT axial slices (mediastinal window, "
-    "cardiac and lower chest level).\n"
-    "For EACH finding below, determine if it is PRESENT or ABSENT based ONLY on what is "
-    "directly visible in the provided images.\n\n"
-    "DEFINITIONS:\n"
-    "- cardiomegaly: enlarged cardiac silhouette relative to the thoracic cavity. On axial CT "
-    "the heart should not occupy more than half the transverse diameter of the thorax.\n"
-    "- hiatal_hernia: stomach or bowel herniating through the esophageal hiatus, appearing as "
-    "a gas- or fluid-containing structure in the posterior mediastinum/lower chest behind the heart.\n\n"
-    "IMPORTANT: Be conservative. Only mark present=true when clearly visible. "
-    "If borderline, prefer present=false.\n\n"
-    + _CONFIDENCE_GUIDE + "\n\n"
-    "Return ONLY this JSON (no markdown, no code fences):\n"
-    "{\n"
-    '  "cardiomegaly":  {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0},\n'
-    '  "hiatal_hernia": {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0}\n'
-    '}\nIf absent, set evidence to "not identified".'
-)
-
-_C6_2D_PROMPT = (
-    "You are an expert radiologist. Examine these chest CT axial slices (lung window).\n"
-    "For EACH finding below, determine if it is PRESENT or ABSENT based ONLY on what is "
-    "directly visible in the provided images.\n\n"
-    "DEFINITIONS:\n"
-    "- bronchiectasis: abnormal, irreversible bronchial dilation. Airways appear wider than "
-    "their accompanying pulmonary artery, or show cylindrical/varicoid/cystic dilation.\n"
-    "- peribronchial_thickening: abnormal thickening of bronchial walls, visible as dense "
-    "concentric rings around airway lumens, beyond what is normal.\n"
-    "- pulmonary_fibrotic_sequela: signs of established lung fibrosis — fine reticulation, "
-    "honeycombing (clustered cystic spaces), or irregular distortion of lung architecture, "
-    "predominantly subpleural or basal.\n\n"
-    "IMPORTANT: Be conservative. Only mark present=true when the finding is clearly and "
-    "unambiguously visible. If borderline, prefer present=false.\n\n"
-    + _CONFIDENCE_GUIDE + "\n\n"
-    "Return ONLY this JSON (no markdown, no code fences):\n"
-    "{\n"
-    '  "bronchiectasis":             {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0},\n'
-    '  "peribronchial_thickening":   {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0},\n'
-    '  "pulmonary_fibrotic_sequela": {"present": true/false, "evidence": "<one sentence>", "confidence": 0.0-1.0}\n'
-    '}\nIf absent, set evidence to "not identified".'
 )
 
 CLUSTER_PROMPTS: dict[str, str] = {
@@ -424,9 +273,6 @@ CLUSTER_PROMPTS: dict[str, str] = {
     "C4": _C4_PROMPT,
     "C5": _C5_PROMPT,
     "C6": _C6_PROMPT,
-    "C4_2D": _C4_2D_PROMPT,
-    "C5_2D": _C5_2D_PROMPT,
-    "C6_2D": _C6_2D_PROMPT,
 }
 
 
@@ -471,11 +317,7 @@ def _parse_ctchat_freeform(cluster_id: str, text: str) -> dict[str, dict[str, An
         if any(low.startswith(p) or f" {p}" in low for p in negative_patterns):
             present = False
             confidence = 0.75
-        elif (
-            "yes" in low or "there is" in low or "there are" in low
-            or "identified" in low or "is present" in low or "are present" in low
-            or "present." in low or "present," in low
-        ):
+        elif "yes" in low or "there is" in low or "there are" in low or "identified" in low:
             present = True
             confidence = 0.75
         else:
@@ -485,43 +327,23 @@ def _parse_ctchat_freeform(cluster_id: str, text: str) -> dict[str, dict[str, An
     return result
 
 
-def _repair_json(text: str) -> str:
-    """Best-effort repair of truncated JSON (e.g. CT-Chat dropping the closing `}`)."""
-    text = text.strip()
-    # Count unmatched braces and append missing closing braces
-    open_count = text.count("{")
-    close_count = text.count("}")
-    missing = open_count - close_count
-    if missing > 0:
-        text = text + "}" * missing
-    return text
-
-
 def parse_cluster_response(cluster_id: str, raw_output: str) -> dict[str, dict[str, Any]]:
     """Parse VLM JSON response for a cluster into per-disease result dicts.
 
     Returns: {disease_key: {"present": bool, "evidence": str, "confidence": float}}
     On parse failure for JSON: tries freeform parser for CT-Chat numbered answers.
     """
-    cleaned = _clean_json(raw_output)
     try:
-        data = json.loads(cleaned)
+        data = json.loads(_clean_json(raw_output))
     except json.JSONDecodeError:
-        # Try repairing truncated JSON (CT-Chat commonly drops closing braces)
+        import re
+        m = re.search(r"\{.*\}", raw_output, re.DOTALL)
+        if not m:
+            return _parse_ctchat_freeform(cluster_id, raw_output)
         try:
-            data = json.loads(_repair_json(cleaned))
-        except json.JSONDecodeError:
-            import re
-            m = re.search(r"\{.*\}", raw_output, re.DOTALL)
-            if not m:
-                return _parse_ctchat_freeform(cluster_id, raw_output)
-            try:
-                data = json.loads(m.group(0))
-            except Exception:
-                try:
-                    data = json.loads(_repair_json(m.group(0)))
-                except Exception:
-                    return _parse_ctchat_freeform(cluster_id, raw_output)
+            data = json.loads(m.group(0))
+        except Exception:
+            return _parse_ctchat_freeform(cluster_id, raw_output)
 
     result: dict[str, dict[str, Any]] = {}
     cluster_def = CLUSTER_DEFS[cluster_id]

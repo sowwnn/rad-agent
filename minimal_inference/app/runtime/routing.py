@@ -15,9 +15,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-# Core 18 CT-RATE labels scored by RadBERT (eval_f1.py:PATHOLOGIES_LIST).
-# Report MUST use these exact strings (v1stRad R8).
-CT_RATE_LABELS = [
+# Authoritative 18 labels, copied verbatim from scripts/eval_f1.py:PATHOLOGIES_LIST.
+# F1 is computed by running the RadBERT CTPathologyClassifier over the generated
+# report, so the report MUST use these exact strings (v1stRad R8).
+CANONICAL_LABELS = [
     "Medical material",
     "Arterial wall calcification",
     "Cardiomegaly",
@@ -36,12 +37,6 @@ CT_RATE_LABELS = [
     "Consolidation",
     "Bronchiectasis",
     "Interlobular septal thickening",
-]
-
-# Extended set includes additional clinical findings not scored by RadBERT but
-# reported in the output (e.g. Pneumothorax — absent from CT-RATE evaluation schema).
-CANONICAL_LABELS = CT_RATE_LABELS + [
-    "Pneumothorax",
 ]
 
 
@@ -73,8 +68,6 @@ ROUTES: tuple[DiseaseRoute, ...] = (
     DiseaseRoute("interlobular_septal_thickening", "Interlobular septal thickening", "2d",
                  "C1", "lung", "parenchyma",
                  ["interlobular septal thickening", "septal thickening", "interlobular"]),
-    DiseaseRoute("pneumothorax", "Pneumothorax", "2d", "C1", "lung", "parenchyma",
-                 ["pneumothorax", "pneumothoraces", "air in pleural space", "pleural air"]),
     # ── C2: pleura / pericardium, mediastinal window, dependent + cardiac slices ──
     DiseaseRoute("pleural_effusion", "Pleural effusion", "2d", "C2", "mediastinal",
                  "dependent", ["pleural effusion", "pleural fluid", "effusion in pleural space"]),
@@ -143,12 +136,11 @@ def match_disease_key(text: str) -> str | None:
 
 def _validate() -> None:
     keys = [r.disease_key for r in ROUTES]
-    n = len(CANONICAL_LABELS)
-    assert len(keys) == n, f"expected {n} routes, got {len(keys)}"
-    assert len(set(keys)) == n, "duplicate disease_key"
+    assert len(keys) == 18, f"expected 18 routes, got {len(keys)}"
+    assert len(set(keys)) == 18, "duplicate disease_key"
     labels = {r.canonical_label for r in ROUTES}
     assert labels == set(CANONICAL_LABELS), (
-        "routing labels drifted from CANONICAL_LABELS: "
+        "routing labels drifted from eval_f1 PATHOLOGIES_LIST: "
         f"missing={set(CANONICAL_LABELS) - labels}, extra={labels - set(CANONICAL_LABELS)}"
     )
     for cluster in CLUSTERS:
