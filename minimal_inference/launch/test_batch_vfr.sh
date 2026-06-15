@@ -74,7 +74,7 @@ export RADAGENT_WINDOWED_IMAGES_ROOT="${WINDOWED_IMAGES_ROOT}"
 export RADAGENT_OUTPUTS_ROOT="${OUTPUTS_ROOT}"
 export GENAI_API_KEY="${GENAI_API_KEY:-${GEMINI_API_KEY:-}}"
 export GEMINI_API_KEY="${GEMINI_API_KEY:-${GENAI_API_KEY:-}}"
-export CLAUDE_API_KEY="${CLAUDE_API_KEY:-}"
+export CLAUDE_API_KEY="${CLAUDE_API_KEY}"
 # Verify-first gọi slice_vqa trực tiếp — không dùng MedGemma slice_vqa server
 export SLICE_VQA_BACKEND="${SLICE_VQA_BACKEND:-gemini}"
 
