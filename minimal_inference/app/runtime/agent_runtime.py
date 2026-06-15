@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterator
 
 from radagent.tools.tool_configs import build_tool_selection_prompt
+from app.runtime.referee import request_referee_directives
 
 
 ART_DEFAULT_PROMPT = (
@@ -60,6 +61,20 @@ def clean_and_convert_to_json(input_string, verbose=False):
         json_obj = json.loads(input_string)
         return json_obj
     except:  # noqa
+        # Models (e.g. Gemini) frequently emit literal newlines inside JSON
+        # string values; strict=False tolerates control characters in strings.
+        try:
+            return json.loads(input_string, strict=False)
+        except:  # noqa
+            pass
+        # raw_decode also tolerates trailing junk after the object (e.g. a
+        # stray extra closing brace), while strict=False keeps newline tolerance.
+        try:
+            obj, _ = json.JSONDecoder(strict=False).raw_decode(input_string.strip())
+            if isinstance(obj, (dict, list)):
+                return obj
+        except:  # noqa
+            pass
         # If direct parsing fails, attempt to clean the string
         if verbose:
             print(
@@ -223,6 +238,31 @@ def append_message(messages: list[dict[str, str]], role: str, content: str) -> d
     return message
 
 
+def api_messages(
+    messages: list[dict[str, str]], is_local_vllm: bool
+) -> list[dict[str, str]]:
+    """Adapt the internal message trace for the target chat-completions endpoint.
+
+    This agent uses a custom JSON action protocol rather than native OpenAI tool
+    calls, so tool results are appended as plain ``role: "tool"`` messages with no
+    ``tool_call_id``. A local vLLM server tolerates this, but strict external
+    providers (OpenAI, the Gemini OpenAI-compatible endpoint) reject a ``tool``
+    message that is not tied to a preceding ``tool_calls``. For external providers we
+    relabel tool results as ``user`` messages so the content still reaches the model.
+    """
+    if is_local_vllm:
+        return messages
+    adapted: list[dict[str, str]] = []
+    for message in messages:
+        if message.get("role") == "tool":
+            adapted.append(
+                {"role": "user", "content": f"Tool result:\n{message.get('content', '')}"}
+            )
+        else:
+            adapted.append(message)
+    return adapted
+
+
 def serialize_message_content(payload: Any) -> str:
     if isinstance(payload, str):
         return payload
@@ -237,6 +277,123 @@ def parse_assistant_decision(message: dict[str, str]) -> dict[str, Any] | None:
         return None
     payload = clean_and_convert_to_json(message.get("content", ""))
     return payload if isinstance(payload, dict) else None
+
+
+# --- Conditional cross-check gate (Tầng 0) ---------------------------------------
+# Narrow contested bands: only pathologies the classifier is genuinely unsure about,
+# or where it sharply disagrees with the report, are sent to the critic.
+GATE_BORDER_LOW = 0.30
+GATE_BORDER_HIGH = 0.65
+GATE_CONF_POS = 0.70
+GATE_CONF_NEG = 0.20
+MAX_CRITIC_ROUNDS = 2
+
+# Report-mention synonyms per classifier pathology, for recall/precision triggers.
+PATHOLOGY_SYNONYMS: dict[str, list[str]] = {
+    "Medical material": ["medical material", "device", "catheter", "tube", "line", "pacemaker", "clip", "stent", "port", "wire"],
+    "Arterial wall calcification": ["arterial wall calcification", "aortic calcification", "vascular calcification", "atherosclerot"],
+    "Cardiomegaly": ["cardiomegaly", "enlarged heart", "cardiac enlargement", "heart is enlarged"],
+    "Pericardial effusion": ["pericardial effusion", "pericardial fluid"],
+    "Coronary artery wall calcification": ["coronary artery", "coronary calcification", "coronary calcium"],
+    "Hiatal hernia": ["hiatal hernia", "hiatus hernia"],
+    "Lymphadenopathy": ["lymphadenopathy", "lymph node", "lymphadenopath", "enlarged node"],
+    "Emphysema": ["emphysema", "emphysematous"],
+    "Atelectasis": ["atelectasis", "atelectatic", "collapse"],
+    "Lung nodule": ["nodule", "nodular"],
+    "Lung opacity": ["opacity", "opacities", "ground-glass", "ground glass", "ggo"],
+    "Pulmonary fibrotic sequela": ["fibrosis", "fibrotic", "scarring", "scar"],
+    "Pleural effusion": ["pleural effusion", "pleural fluid"],
+    "Mosaic attenuation pattern": ["mosaic", "mosaic attenuation"],
+    "Peribronchial thickening": ["peribronchial thickening", "bronchial wall thickening", "peribronchial"],
+    "Consolidation": ["consolidation", "consolidative"],
+    "Bronchiectasis": ["bronchiectasis", "bronchiectatic"],
+    "Interlobular septal thickening": ["interlobular septal thickening", "septal thickening", "interlobular"],
+}
+
+_CLASSIFIER_PROB_RE = re.compile(
+    r"Pathology:\s*([^,]+?),\s*Prediction:\s*\w+,\s*Probability:\s*([0-9]*\.?[0-9]+)"
+)
+
+
+def parse_classifier_probs(messages: list[dict[str, str]]) -> dict[str, float]:
+    """Extract {pathology: probability} from disease_classifier_tool results in the trace."""
+    probs: dict[str, float] = {}
+    for message in messages:
+        if message.get("role") != "tool":
+            continue
+        for name, value in _CLASSIFIER_PROB_RE.findall(message.get("content", "")):
+            try:
+                probs[name.strip()] = float(value)
+            except ValueError:
+                continue
+    return probs
+
+
+def report_mentions(report_lower: str, pathology: str) -> bool:
+    for synonym in PATHOLOGY_SYNONYMS.get(pathology, [pathology.lower()]):
+        if synonym in report_lower:
+            return True
+    return False
+
+
+def compute_contested(probs: dict[str, float], report: str) -> list[dict[str, Any]]:
+    """Apply the three narrow triggers; return contested findings (possibly empty)."""
+    report_lower = report.lower()
+    contested: list[dict[str, Any]] = []
+    for pathology, prob in probs.items():
+        mentioned = report_mentions(report_lower, pathology)
+        if GATE_BORDER_LOW <= prob <= GATE_BORDER_HIGH:
+            trigger = "border"
+        elif prob >= GATE_CONF_POS and not mentioned:
+            trigger = "miss-recall"
+        elif prob <= GATE_CONF_NEG and mentioned:
+            trigger = "precision-risk"
+        else:
+            continue
+        contested.append(
+            {
+                "pathology": pathology,
+                "prob": round(prob, 4),
+                "report_mentions": mentioned,
+                "trigger": trigger,
+            }
+        )
+    return contested
+
+
+def tools_used_in_trace(messages: list[dict[str, str]]) -> list[str]:
+    used: set[str] = set()
+    for message in messages:
+        decision = parse_assistant_decision(message)
+        if decision and decision.get("action") == "call_tool":
+            name = decision.get("tool_name")
+            if name:
+                used.add(str(name))
+    return sorted(used)
+
+
+def build_directive_message(directives: list[str]) -> str:
+    bullet_list = "\n".join(f"- {d}" for d in directives)
+    return (
+        "CROSS-CHECK REQUIRED before finalizing. A disease classifier disagrees with "
+        "your drafted answer on the findings below. Re-verify EACH one using the "
+        "suggested tool (which must differ from what you already used for that "
+        "finding), update your preliminary_findings accordingly, then produce a new "
+        f"final_answer.\n{bullet_list}"
+    )
+
+
+async def gate_fetch_classifier(mcp_client: Any, image_path: str) -> str | None:
+    """Call disease_classifier_tool once to obtain probabilities the trace lacks."""
+    try:
+        result = await mcp_client.call_tool(
+            "disease_classifier_tool", {"image_path": image_path}
+        )
+    except Exception:
+        return None
+    if result is None:
+        return None
+    return serialize_message_content(result_payload(result))
 
 
 @dataclass(slots=True)
@@ -268,7 +425,12 @@ async def stream_agent_rollout(
     from fastmcp import Client as MCPClient
     from openai import AsyncOpenAI
 
-    openai_client = AsyncOpenAI(base_url=model_url, api_key=api_key)
+    # The Gemini OpenAI-compatible endpoint can be slow on large contexts; give each
+    # call a generous timeout and let the SDK retry transient timeouts/5xx with backoff
+    # so one slow response does not abort the whole rollout.
+    openai_client = AsyncOpenAI(
+        base_url=model_url, api_key=api_key, timeout=180.0, max_retries=5
+    )
 
     async with MCPClient(toolbox_url, timeout=3600) as mcp_client:
         all_tools = await mcp_client.list_tools()
@@ -285,18 +447,73 @@ async def stream_agent_rollout(
         num_failed_formatting = 0
         yield list(messages)
 
+        # The `chat_template_kwargs` extra body is a vLLM-specific feature used to
+        # disable Qwen thinking mode. External OpenAI-compatible providers (e.g. the
+        # Gemini OpenAI-compatible endpoint) reject unknown fields, so only send it
+        # when talking to a local vLLM server.
+        is_local_vllm = "127.0.0.1" in model_url or "localhost" in model_url
+        extra_body = (
+            {"chat_template_kwargs": {"enable_thinking": False}}
+            if is_local_vllm
+            else None
+        )
+
+        critic_rounds = 0
+        gate_classifier_called = False
+
         for _ in range(1, max_steps + 1):
             response = await openai_client.chat.completions.create(
                 model=model_name,
-                messages=messages,
+                messages=api_messages(messages, is_local_vllm),
                 temperature=1.0,
                 max_completion_tokens=4096,
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                extra_body=extra_body,
             )
             content = response.choices[0].message.content or ""
+            decision = clean_and_convert_to_json(content)
+            action = decision.get("action") if isinstance(decision, dict) else None
+
+            # final_answer is gated: collect_agent_rollout finalizes on the first
+            # yielded final_answer, so defer the assistant yield until the uncertainty
+            # gate accepts. The message is still appended to keep orchestrator context
+            # across a rejected critic round.
+            if action == "final_answer":
+                num_failed_formatting = 0
+                assistant_msg = append_message(messages, "assistant", content)
+
+                if critic_rounds >= MAX_CRITIC_ROUNDS:
+                    yield [assistant_msg]
+                    return
+
+                probs = parse_classifier_probs(messages)
+                if not probs and not gate_classifier_called and image_path:
+                    gate_classifier_called = True
+                    clf_text = await gate_fetch_classifier(mcp_client, image_path)
+                    if clf_text:
+                        yield [append_message(messages, "tool", clf_text)]
+                        probs = parse_classifier_probs(messages)
+
+                contested = compute_contested(probs, decision.get("answer") or "")
+                if not contested:
+                    yield [assistant_msg]
+                    return
+
+                directives = await request_referee_directives(
+                    contested=contested,
+                    report=decision.get("answer") or "",
+                    tools_used=tools_used_in_trace(messages),
+                )
+                if not directives:
+                    # Fail-soft: critic unavailable / nothing to re-check -> accept.
+                    yield [assistant_msg]
+                    return
+
+                critic_rounds += 1
+                yield [append_message(messages, "user", build_directive_message(directives))]
+                continue
+
             yield [append_message(messages, "assistant", content)]
 
-            decision = clean_and_convert_to_json(content)
             if decision is None:
                 num_failed_formatting += 1
                 yield [append_message(messages, "user", JSON_RETRY_MESSAGE)]
@@ -305,10 +522,6 @@ async def stream_agent_rollout(
                 continue
 
             num_failed_formatting = 0
-            action = decision.get("action")
-            if action == "final_answer":
-                return
-
             if action != "call_tool":
                 yield [append_message(messages, "user", UNKNOWN_ACTION_MESSAGE)]
                 continue

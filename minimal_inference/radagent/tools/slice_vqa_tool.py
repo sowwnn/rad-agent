@@ -97,9 +97,15 @@ class GPTSliceVQATool:
 
 
 class GeminiSliceVQATool:
-    def __init__(self, model="gemini-3-pro-preview"):
-        self.client = genai.Client(api_key=os.getenv("GENAI_API_KEY"))
-        self.model = model
+    def __init__(self, model=None):
+        api_key = os.getenv("GENAI_API_KEY") or os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            raise RuntimeError(
+                "slice_vqa_tool is configured for the Gemini backend but neither "
+                "GENAI_API_KEY nor GEMINI_API_KEY is set."
+            )
+        self.client = genai.Client(api_key=api_key)
+        self.model = model or os.getenv("SLICE_VQA_GEMINI_MODEL", "gemini-2.5-flash")
 
     def run(self, png_paths, prompt):
         if isinstance(png_paths, str):
@@ -213,6 +219,135 @@ class vLLMSliceVQATool:
         return {"meta": None, "outputs": result}
 
 
+class MedGemmaSliceVQATool:
+    """Local MedGemma-4B (4-bit) backend for slice VQA.
+
+    Same ``run(png_paths, prompt)`` interface as ``GeminiSliceVQATool`` so the tool
+    surface (``slice_vqa_tool``) is unchanged. MedGemma is gated on HF; the process
+    must have HF_TOKEN set to download the weights.
+    """
+
+    def __init__(self, model_id="google/medgemma-4b-it", device="cuda:0"):
+        from transformers import (
+            AutoModelForImageTextToText,
+            AutoProcessor,
+            BitsAndBytesConfig,
+        )
+
+        self.device = device
+        quantization_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_use_double_quant=True,
+        )
+        self.processor = AutoProcessor.from_pretrained(model_id)
+        self.model = AutoModelForImageTextToText.from_pretrained(
+            model_id,
+            quantization_config=quantization_config,
+            torch_dtype=torch.float16,
+            device_map=device,
+            low_cpu_mem_usage=True,
+        )
+        self.model.eval()
+
+    def run(self, png_paths: List[str], prompt: str) -> dict:
+        if isinstance(png_paths, str):
+            png_paths = [png_paths]
+        try:
+            images = [load_slice_as_model_image(p) for p in png_paths]
+        except ValueError as exc:
+            return {"meta": None, "outputs": f"ERROR: {exc}"}
+
+        content = [{"type": "image", "image": image} for image in images]
+        content.append({"type": "text", "text": prompt})
+        messages = [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "You are an expert radiologist analyzing chest CT slices.",
+                    }
+                ],
+            },
+            {"role": "user", "content": content},
+        ]
+
+        inputs = self.processor.apply_chat_template(
+            messages,
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+        ).to(self.model.device)
+        if "pixel_values" in inputs:
+            inputs["pixel_values"] = inputs["pixel_values"].to(torch.float16)
+        input_len = inputs["input_ids"].shape[-1]
+
+        with torch.inference_mode():
+            generation = self.model.generate(
+                **inputs, max_new_tokens=512, do_sample=False
+            )
+        answer = self.processor.decode(
+            generation[0][input_len:], skip_special_tokens=True
+        ).strip()
+        return {"meta": None, "outputs": answer}
+
+
+class ClaudeSliceVQATool:
+    """Claude API backend for slice VQA (used by the verify-first pipeline for C1-C3).
+
+    Sends PNG slices as base64 to the Anthropic messages API.
+    Requires CLAUDE_API_KEY environment variable.
+    Optionally override model with SLICE_VQA_CLAUDE_MODEL (default: claude-sonnet-4-6).
+    """
+
+    def __init__(self) -> None:
+        api_key = os.getenv("CLAUDE_API_KEY")
+        if not api_key:
+            raise RuntimeError(
+                "slice_vqa_tool Claude backend requires CLAUDE_API_KEY to be set."
+            )
+        import anthropic
+        self._client = anthropic.Anthropic(api_key=api_key)
+        self._model = os.getenv("SLICE_VQA_CLAUDE_MODEL", "claude-sonnet-4-6")
+
+    def run(self, png_paths: List[str], prompt: str) -> dict:
+        if isinstance(png_paths, str):
+            png_paths = [png_paths]
+        png_paths = [p.replace("'", "") for p in png_paths]
+
+        content = []
+        for path in png_paths:
+            if path.endswith(".npy"):
+                img = np.load(path)
+                img = (img - np.min(img)) / (np.max(img) - np.min(img))
+                pil = Image.fromarray((img * 255).astype(np.uint8)).convert("RGB")
+                path = path.replace(".npy", ".png")
+                pil.save(path)
+            elif not path.endswith(".png"):
+                return {"meta": None, "outputs": f"ERROR: unsupported file type: {path}"}
+            with open(path, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode()
+            content.append({
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": b64},
+            })
+        content.append({"type": "text", "text": prompt})
+
+        response = self._client.messages.create(
+            model=self._model,
+            max_tokens=1024,
+            messages=[{"role": "user", "content": content}],
+        )
+        text = "".join(
+            getattr(block, "text", "") for block in response.content
+            if getattr(block, "type", None) == "text"
+        )
+        return {"meta": None, "outputs": text}
+
+
 if __name__ == "__main__":
     from fastmcp import FastMCP
     from tool_configs import args_tools
@@ -221,12 +356,37 @@ if __name__ == "__main__":
 
     mcp = FastMCP("see", stateless_http=False)
 
-    slice_vqa_tool_instance = vLLMSliceVQATool()
+    # Backend selection. Default to the local MedGemma-4B (4-bit) backend.
+    # SLICE_VQA_BACKEND=gemini   → Gemini API (no GPU needed)
+    # SLICE_VQA_BACKEND=claude   → Claude API (verify-first pipeline, C1-C3)
+    # SLICE_VQA_BACKEND=vllm     → local Gemma vLLM server
+    # (default)                  → MedGemma-4B local
+    backend = os.getenv("SLICE_VQA_BACKEND", "medgemma").lower()
+    if backend == "vllm":
+        slice_vqa_tool_instance = vLLMSliceVQATool()
 
-    @mcp.tool()
-    async def slice_vqa_tool(image_paths: List[str], question: str) -> dict:
-        return slice_vqa_tool_instance.run_alternative(
-            png_paths=image_paths, prompt=question
-        )
+        @mcp.tool()
+        async def slice_vqa_tool(image_paths: List[str], question: str) -> dict:
+            return slice_vqa_tool_instance.run_alternative(
+                png_paths=image_paths, prompt=question
+            )
+    elif backend == "medgemma":
+        medgemma_instance = MedGemmaSliceVQATool()
+
+        @mcp.tool()
+        async def slice_vqa_tool(image_paths: List[str], question: str) -> dict:
+            return medgemma_instance.run(png_paths=image_paths, prompt=question)
+    elif backend == "claude":
+        claude_instance = ClaudeSliceVQATool()
+
+        @mcp.tool()
+        async def slice_vqa_tool(image_paths: List[str], question: str) -> dict:
+            return claude_instance.run(png_paths=image_paths, prompt=question)
+    else:
+        gemini_instance = GeminiSliceVQATool()
+
+        @mcp.tool()
+        async def slice_vqa_tool(image_paths: List[str], question: str) -> dict:
+            return gemini_instance.run(png_paths=image_paths, prompt=question)
 
     mcp.run(transport="http", host=args.host, port=args.port)

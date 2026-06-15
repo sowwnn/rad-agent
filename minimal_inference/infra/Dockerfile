@@ -67,8 +67,7 @@ RUN apt-get update \
         --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
-COPY environment_reqs /tmp/environment_reqs
-COPY env/bootstrap_qwen_vllm_agent_runtime.sh /tmp/bootstrap_qwen_vllm_agent_runtime.sh
+COPY minimal_inference/environment_reqs /tmp/environment_reqs
 
 RUN bash -lc ' \
       echo "[docker-preflight] nvcc path:"; \
@@ -83,7 +82,6 @@ RUN bash -lc ' \
     '
 
 RUN micromamba create -y -n ctchat-tools-runtime -f /tmp/environment_reqs/ctchat-tools-runtime.yml \
-    && micromamba create -y -n qwen-vllm-agent-runtime -f /tmp/environment_reqs/qwen-vllm-agent-runtime.yml \
     && micromamba create -y -n ctclip-runtime -f /tmp/environment_reqs/ctclip-runtime.yml \
     && micromamba clean --all --yes
 
@@ -93,29 +91,29 @@ RUN micromamba run -n ctchat-tools-runtime pip install \
     && micromamba run -n ctclip-runtime pip install \
       --index-url https://download.pytorch.org/whl/${CUDA_VERSION_PATH} \
       torch==${TORCH_VERSION} torchvision==0.23.0 torchaudio==2.8.0 \
-    && micromamba run -n qwen-vllm-agent-runtime pip install \
-      --index-url https://download.pytorch.org/whl/${CUDA_VERSION_PATH} \
-      torch==${TORCH_VERSION} torchvision==0.23.0 torchaudio==2.8.0 \
     && micromamba clean --all --yes
 
 RUN micromamba run -n ctchat-tools-runtime pip install \
-      gradio \
-    && micromamba run -n qwen-vllm-agent-runtime bash /tmp/bootstrap_qwen_vllm_agent_runtime.sh qwen-vllm-agent-runtime \
+      bitsandbytes==0.48.1 \
     && micromamba clean --all --yes
 
-COPY . /workspace/minimal_inference
+# Install specific pip packages for ctchat-tools-runtime
+RUN micromamba run -n ctchat-tools-runtime pip install \
+      "uvicorn[standard]" \
+      anthropic==0.71.0
 
+# Copy the entire repository content into the workspace
+COPY . /workspace/
+WORKDIR /workspace/
+
+# Make scripts executable
 RUN chmod +x \
-    /workspace/minimal_inference/launch/start_inference_stack.sh \
-    /workspace/minimal_inference/launch/start_tool_node_simple.sh \
-    /workspace/minimal_inference/launch/serve_ct_agent.sh \
-    /workspace/minimal_inference/env/bootstrap_qwen_vllm_agent_runtime.sh \
-    /workspace/minimal_inference/env/ensure_qwen_vllm_agent_runtime.sh \
-    /workspace/minimal_inference/infra/build.sh
+    minimal_inference/launch/start_inference_stack.sh \
+    minimal_inference/launch/start_tool_node_simple.sh \
+    minimal_inference/launch/serve_ct_agent.sh \
+    minimal_inference/env/bootstrap_qwen_vllm_agent_runtime.sh \
+    minimal_inference/env/ensure_qwen_vllm_agent_runtime.sh \
+    minimal_inference/infra/build.sh
 
-WORKDIR /workspace/minimal_inference
-
-EXPOSE 8000 8080 6009 7006 7010 7011 7012 7013 7014 7016 7017 7018 7019
-
-ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["bash", "/workspace/minimal_inference/launch/start_inference_stack.sh"]
+# Set the default command
+CMD ["/bin/bash"]

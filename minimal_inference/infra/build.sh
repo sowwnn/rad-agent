@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+MINIMAL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# The Dockerfile uses repo-root-relative paths (COPY minimal_inference/..., COPY .),
+# so the build context must be the repository root, not minimal_inference/.
+REPO_ROOT="$(cd "${MINIMAL_ROOT}/.." && pwd -P)"
 
-cd "${ROOT}"
+cd "${REPO_ROOT}"
 
-exec podman build \
-  -f "${ROOT}/infra/Dockerfile" \
-  -v "${ROOT}/infra/workaround/ubuntu.sources:/etc/apt/sources.list.d/ubuntu.sources:ro,z" \
-  -v "${ROOT}/infra/workaround/99-jfrog-proxy:/etc/apt/apt.conf.d/99-jfrog-proxy:ro,z" \
+exec docker build \
+  -f "${MINIMAL_ROOT}/infra/Dockerfile" \
   -t tool_box \
-  "${ROOT}"
+  "${REPO_ROOT}"

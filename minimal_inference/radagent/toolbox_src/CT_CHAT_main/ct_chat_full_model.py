@@ -1,5 +1,8 @@
 from pathlib import Path
+from collections import OrderedDict
+import os
 import sys
+import time
 import nibabel as nib
 
 import torch
@@ -155,7 +158,11 @@ class CTChat_full_model(nn.Module):
         )
 
         self.device = device
-        self.df = pd.read_csv(CT_RATE_ROOT / "metadata/train_metadata.csv")
+        # train_metadata.csv was only used by the (now disabled) per-volume spacing
+        # lookup in run_batch. Load it lazily so CT-Chat inference does not require the
+        # full CT-RATE metadata to be present on disk.
+        metadata_csv = CT_RATE_ROOT / "metadata/train_metadata.csv"
+        self.df = pd.read_csv(metadata_csv) if metadata_csv.exists() else None
 
         # image encoder
         self.image_encoder.load(CT_CHAT_MODELS / "models/CT-CLIP-Related/encoder.pth")
@@ -170,8 +177,15 @@ class CTChat_full_model(nn.Module):
         self.model_base = CT_CHAT_MODELS / "models/meta-llama/Llama-3.1-8B-Instruct"
         self.model_name = get_model_name_from_path(self.model_path)
 
-        self.load_4bit = False
-        self.load_8bit = False
+        # Quantization toggles. On a single 24GB GPU two CT-Chat instances (ct_vqa +
+        # report_generation) plus the disease classifier do not fit in bf16, so default
+        # to 4-bit. Override with CT_CHAT_LOAD_4BIT / CT_CHAT_LOAD_8BIT.
+        self.load_4bit = os.getenv("CT_CHAT_LOAD_4BIT", "1") == "1"
+        self.load_8bit = os.getenv("CT_CHAT_LOAD_8BIT", "0") == "1"
+        # PEFT cannot merge_and_unload() LoRA weights into a bitsandbytes-quantized
+        # base, so keep the adapter unmerged whenever we load in 4-bit/8-bit.
+        if self.load_4bit or self.load_8bit:
+            merge_lora_weights = False
         self.tokenizer, self.model, self.image_processor, self.context_len = (
             load_pretrained_model(
                 self.model_path,
@@ -184,56 +198,87 @@ class CTChat_full_model(nn.Module):
                 return_base_model_only=return_base_model_only,
             )
         )
+        # Llama-3 stop tokens. generate() previously passed no eos/stopping criteria,
+        # so the model ran to max_new_tokens and echoed/leaked its system prompt instead
+        # of stopping at the assistant turn boundary (<|eot_id|>).
+        eot_id = self.tokenizer.convert_tokens_to_ids("<|eot_id|>")
+        self._terminators = [self.tokenizer.eos_token_id]
+        if eot_id is not None and eot_id != self.tokenizer.unk_token_id:
+            self._terminators.append(eot_id)
+        # Per-volume cache of CTViT-encoded image tokens, keyed by image_path.
+        # The agent issues many VQA calls against the SAME volume; the encoder
+        # output is independent of the text query, so we encode once and reuse.
+        # Each entry is a [1, n_tokens, dim] fp16 tensor (~14 MB), so a tiny
+        # capacity is plenty for the single-volume-at-a-time workflow.
+        self._enc_cache = OrderedDict()
+        self._enc_cache_max = int(os.getenv("CT_CHAT_ENC_CACHE_SIZE", "2"))
+
         print("#####" * 5)
         print("loading finish!")
 
     def run_batch(self, queries, image_paths):
         batch_size = len(queries)
-        image_tensors = []
         prompts = []
         image_sizes = []
 
+        # Per successful item: its CTViT-encoded tokens ([1, n_tokens, dim] fp16).
+        encoded_list = []
+        # Cache misses to encode in one batched forward: (slot_in_encoded_list, path).
+        to_encode = []
+        raw_tensors = []
         failed_indices = []
+
+        t_load0 = time.time()
         for i in range(batch_size):
             query = queries[i]
             image_path = image_paths[i]
 
-            # try:
-            #     file_name = image_path.split("/")[-1]
-            #     row = self.df[self.df["VolumeName"] == file_name]
-            #     xy_spacing = float(row["XYSpacing"].iloc[0][1:][:-2].split(",")[0])
-            #     z_spacing = float(row["ZSpacing"].iloc[0])
-            # except Exception as e:
-            #     try:
-            #         file_name = (
-            #             image_path.split("/")[-2].replace(".nii", "").replace(".gz", "")
-            #             + ".nii.gz"
-            #         )
-            #         row = self.df[self.df["VolumeName"] == file_name]
-            #         xy_spacing = float(row["XYSpacing"].iloc[0][1:][:-2].split(",")[0])
-            #         z_spacing = float(row["ZSpacing"].iloc[0])
-            #     except Exception as e:
-            #         xy_spacing = None
-            #         z_spacing = None
-            #         print(f"Error in finding spacing for {image_path}: {e}", flush=True)
-            try:
-                image = nii_img_to_tensor(path=image_path)
-            except Exception as e:
-                failed_indices.append(i)
-                continue
+            cached = self._enc_cache.get(image_path)
+            if cached is None:
+                try:
+                    raw = nii_img_to_tensor(path=image_path).to(self.device)
+                except Exception:
+                    failed_indices.append(i)
+                    continue
+                encoded_list.append(None)
+                to_encode.append((len(encoded_list) - 1, image_path))
+                raw_tensors.append(raw)
+            else:
+                self._enc_cache.move_to_end(image_path)
+                encoded_list.append(cached)
 
-            image = image.to(self.device)
-            image_tensors.append(image)
-            # print(image.shape, flush=True)
             conv = conv_templates[self.conv_mode].copy()
             conv.append_message(conv.roles[0], query)
             conv.append_message(conv.roles[1], None)
             prompts.append(conv.get_prompt())
-        # print(prompts, flush=True)
+        t_load = time.time() - t_load0
+
+        # Encode only the cache misses, then store + reuse the encoded tokens.
+        t_enc = 0.0
+        if to_encode:
+            raw_batch = torch.cat(raw_tensors, dim=0).to(self.device)
+            t_enc0 = time.time()
+            # CTViT encodes the full 3D volume; without inference_mode it retains the
+            # autograd graph/activations (~several GB), which OOMs a 24GB GPU alongside
+            # the fp16 LLM. Inference only, so disable grad tracking here.
+            with torch.inference_mode():
+                enc = self.image_encoder(raw_batch, return_encoded_tokens=True)
+            enc = enc.to(dtype=torch.float16)
+            t_enc = time.time() - t_enc0
+            for k, (slot, path) in enumerate(to_encode):
+                # clone() so the cached entry does not retain the whole batch tensor.
+                tok = enc[k : k + 1].clone()
+                encoded_list[slot] = tok
+                self._enc_cache[path] = tok
+                self._enc_cache.move_to_end(path)
+            while len(self._enc_cache) > self._enc_cache_max:
+                self._enc_cache.popitem(last=False)
+
         # [B, C, H, W]
-        if len(image_tensors) > 0:
-            images = torch.cat(image_tensors, dim=0).to(self.device)
-            images = self.image_encoder(images, return_encoded_tokens=True)
+        t_gen = 0.0
+        outputs = []
+        if len(encoded_list) > 0:
+            images = torch.cat(encoded_list, dim=0).to(self.device)
             image_sizes = [images.shape[1:]] * images.shape[0]
             images = images.to(dtype=torch.float16)
 
@@ -244,12 +289,7 @@ class CTChat_full_model(nn.Module):
             )
 
             input_ids = input_ids.to(self.model.device)
-            # print(IMAGE_TOKEN_INDEX, flush=True)
-            # print(input_ids[0], flush=True)
-            # print(input_ids.shape, flush=True)
-            # print(images.shape, flush=True)
-            # print(image_sizes, flush=True)
-            # print(input_ids.shape, flush=True)
+            t_gen0 = time.time()
 
             with torch.inference_mode():
                 output_ids = self.model.generate(
@@ -259,19 +299,34 @@ class CTChat_full_model(nn.Module):
                     do_sample=True if self.temperature > 0 else False,
                     temperature=self.temperature,
                     max_new_tokens=self.max_new_tokens,
+                    eos_token_id=self._terminators,
+                    pad_token_id=self.tokenizer.eos_token_id,
                     use_cache=True,
                 )
 
             outputs = self.tokenizer.batch_decode(output_ids, skip_special_tokens=True)
+            t_gen = time.time() - t_gen0
+
+        n_miss = len(to_encode)
+        n_hit = len(encoded_list) - n_miss
+        print(
+            f"[ct-chat] batch={batch_size} enc_hit={n_hit} enc_miss={n_miss} "
+            f"load={t_load:.2f}s enc={t_enc:.2f}s gen={t_gen:.2f}s",
+            flush=True,
+        )
 
         outputs_f = []
         c = 0
         for i in range(batch_size):
-            if i in failed_indices:
+            if i in failed_indices or c >= len(outputs):
                 outputs_f.append("ERROR: file not found.")
             else:
                 outputs_f.append(outputs[c].strip())
                 c += 1
+        # Return the per-inference activation cache to the GPU. PyTorch's caching
+        # allocator otherwise keeps it reserved inside this process, starving the
+        # CT-CLIP classifier and TotalSegmentator that share the single 24GB GPU.
+        torch.cuda.empty_cache()
         return outputs_f
 
 

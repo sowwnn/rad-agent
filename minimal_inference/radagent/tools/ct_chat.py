@@ -55,12 +55,13 @@ class GPUWorker:
             queries = [b[0] for b in batch]
             image_paths = [b[1] for b in batch]
             futures = [b[2] for b in batch]
+            suffixes = [b[3] for b in batch]
 
             try:
                 # CRITICAL: Run in executor so this GPU doesn't block the event loop
                 # This allows the OTHER worker to keep picking up items while this one computes.
                 results = await loop.run_in_executor(
-                    None, self.run_batch_sync, queries, image_paths
+                    None, self.run_batch_sync, queries, image_paths, suffixes
                 )
 
                 for res, fut in zip(results, futures):
@@ -68,15 +69,17 @@ class GPUWorker:
                         fut.set_result(res)
 
             except Exception as e:
-                print(f"[GPU {self.device_id}] Error: {e}", flush=True)
+                import traceback
+                print(f"[GPU {self.device_id}] Error: {type(e).__name__}: {e}", flush=True)
+                traceback.print_exc()
                 for fut in futures:
                     if not fut.done():
                         fut.set_exception(e)
 
-    def run_batch_sync(self, queries, image_paths):
+    def run_batch_sync(self, queries, image_paths, suffixes):
         """The blocking synchronous code that runs on the GPU."""
         formatted_queries = [
-            "<image>\n<provided>" + q + "<short_answe>" for q in queries
+            "<image>\n<provided>" + q + s for q, s in zip(queries, suffixes)
         ]
         # Ensure the model uses the correct device logic internally if needed
         return self.model.run_batch(formatted_queries, image_paths)
@@ -117,21 +120,29 @@ if __name__ == "__main__":
     # Initialize the Manager (not the model yet)
     tool_manager = MultiGPUToolManager(num_gpus=visible_gpu_count())
 
-    @mcp.tool()
-    async def ct_vqa_tool(query: str, image_path: str) -> dict:
-        """Analyze CT images using multi-gpu batching."""
+    async def _submit(query: str, image_path: str, suffix: str) -> dict:
         await tool_manager.ensure_workers_started()
 
         loop = asyncio.get_running_loop()
         future = loop.create_future()
 
         # Add to the shared queue. The first available GPU worker will pick it up.
-        await tool_manager.queue.put((query, image_path, future))
+        await tool_manager.queue.put((query, image_path, future, suffix))
 
         try:
             result = await future
             return {"meta": None, "outputs": result}
         except Exception as e:
             return {"meta": "Error", "outputs": str(e)}
+
+    @mcp.tool()
+    async def ct_vqa_tool(query: str, image_path: str) -> dict:
+        """Analyze CT images using multi-gpu batching."""
+        return await _submit(query, image_path, "<long_answer>")
+
+    @mcp.tool()
+    async def report_generation_tool(query: str, image_path: str) -> dict:
+        """Generate a draft CT report from a volume and prompt."""
+        return await _submit(query, image_path, "<report_generation>")
 
     mcp.run(transport="http", host=args.host, port=args.port)

@@ -90,14 +90,27 @@ def load_pretrained_model(
         kwargs["device_map"] = {"": device}
 
     if load_8bit:
-        kwargs["load_in_8bit"] = True
+        # Mirror the 4-bit config: keep mm_projector + lm_head unquantized. The LoRA
+        # loader adds special tokens and calls smart_tokenizer_and_embedding_resize,
+        # which rebuilds the output nn.Linear (lm_head) from its weight dtype — an
+        # int8 lm_head makes the new Parameter non-float and crashes the resize.
+        # Skipping mm_projector also preserves image-token projection quality.
+        kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_8bit=True,
+            llm_int8_skip_modules=["mm_projector", "lm_head"],
+        )
     elif load_4bit:
-        kwargs["load_in_4bit"] = True
         kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_compute_dtype=torch.float16,
             bnb_4bit_use_double_quant=True,
             bnb_4bit_quant_type="nf4",
+            # lm_head must stay unquantized: resize_token_embeddings (called by
+            # smart_tokenizer_and_embedding_resize for the new special tokens) rebuilds
+            # the output nn.Linear from its weight dtype. A 4-bit (uint8) lm_head makes
+            # the new Parameter non-float -> "Only Tensors of floating point ... can
+            # require gradients". Keeping it fp16 also helps generation quality.
+            llm_int8_skip_modules=["mm_projector", "lm_head"],
         )
     else:
         kwargs["torch_dtype"] = torch.float16
@@ -141,12 +154,12 @@ def load_pretrained_model(
             if model.lm_head.weight.shape[0] != token_num:
                 model.lm_head.weight = torch.nn.Parameter(
                     torch.empty(
-                        token_num, tokem_dim, device=model.device, dtype=model.dtype
+                        token_num, tokem_dim, device=model.device, dtype=torch.float16
                     )
                 )
                 model.model.embed_tokens.weight = torch.nn.Parameter(
                     torch.empty(
-                        token_num, tokem_dim, device=model.device, dtype=model.dtype
+                        token_num, tokem_dim, device=model.device, dtype=torch.float16
                     )
                 )
 
@@ -189,7 +202,7 @@ def load_pretrained_model(
                     model,
                     model_path,
                     local_files_only=True,
-                    is_trainable=(not merge_lora_weights),
+                    is_trainable=False,  # Always False for inference (decoupled from merge flag)
                 )
                 print("Merging LoRA weights...")
                 if merge_lora_weights:

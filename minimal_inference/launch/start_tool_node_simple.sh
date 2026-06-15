@@ -8,16 +8,19 @@ MAMBA_ROOT_PREFIX="/opt/micromamba"
 PYTHONPATH_RUNTIME="${ROOT}:${RADAGENT_ROOT}"
 
 # Edit these paths for your node.
+# Single-GPU / Gemini "minimalism" layout: the host SSD is bind-mounted at /data
+# (docker run ... -v /media/sowwn/SSD:/data). Heavy model/data roots live on the SSD;
+# the small runtime registry and processed caches live under DATA_ROOT.
 
-DATA_ROOT="${ROOT}/tmp_3d_radagent/local_data"
-CT_RATE_ROOT="/capstor/store/cscs/swissai/a135/wp3-agents/workspace/CT-RATE/dataset"
-CT_CHAT_MODELS_ROOT="/capstor/store/cscs/swissai/a135/wp3-agents/workspace/trained_models/CT_Chat"
+DATA_ROOT="${RADAGENT_MINIMAL_DATA_ROOT:-/data/local_data}"
+CT_RATE_ROOT="${RADAGENT_MINIMAL_CT_RATE_ROOT:-/data/CT-RATE}"
+CT_CHAT_MODELS_ROOT="${RADAGENT_MINIMAL_CT_CHAT_MODELS_ROOT:-/data/ct-chat-models}"
 AGENT_MODELS_ROOT="${DATA_ROOT}/HF_cache"
-PRECOMPUTED_SEG_ROOT="/capstor/store/cscs/swissai/a135/wp3-agents/workspace/PROCESSED_FILES_CT_RATE/saved_segmentations"
-PRECOMPUTED_CLASSIFIER_ROOT="/capstor/store/cscs/swissai/a135/wp3-agents/workspace/PROCESSED_FILES_CT_RATE/saved_classifier"
-WINDOWED_IMAGES_ROOT="/capstor/store/cscs/swissai/a135/wp3-agents/workspace/PROCESSED_FILES_CT_RATE/windowed_images"
-OUTPUTS_ROOT="${RADAGENT_ROOT}/outputs"
-RADCHEST_CT_ROOT="/capstor/store/cscs/swissai/a135/wp3-agents/workspace/RadChestCT"
+PRECOMPUTED_SEG_ROOT="${DATA_ROOT}/processed/saved_segmentations"
+PRECOMPUTED_CLASSIFIER_ROOT="${DATA_ROOT}/processed/saved_classifier"
+WINDOWED_IMAGES_ROOT="${DATA_ROOT}/processed/windowed_images"
+OUTPUTS_ROOT="${DATA_ROOT}/outputs"
+RADCHEST_CT_ROOT="${RADAGENT_MINIMAL_RADCHEST_CT_ROOT:-/data/RadChestCT}"
 
 export RADAGENT_DATA_ROOT="${DATA_ROOT}"
 export RADAGENT_CT_RATE_ROOT="${CT_RATE_ROOT}"
@@ -29,10 +32,35 @@ export RADAGENT_WINDOWED_IMAGES_ROOT="${WINDOWED_IMAGES_ROOT}"
 export RADAGENT_OUTPUTS_ROOT="${OUTPUTS_ROOT}"
 export RADAGENT_RADCHEST_CT_ROOT="${RADCHEST_CT_ROOT}"
 
-cd "${ROOT}"
-mkdir -p "${DATA_ROOT}" "${AGENT_MODELS_ROOT}" "${OUTPUTS_ROOT}"
+# slice_vqa runs on the local MedGemma-4B (4-bit) backend by default. The Gemini API
+# backend (SLICE_VQA_BACKEND=gemini) is still available; surface the key under both
+# names the tool checks. MedGemma is gated on HF, so pass HF_TOKEN through.
+export SLICE_VQA_BACKEND="${SLICE_VQA_BACKEND:-medgemma}"
+export GENAI_API_KEY="${GENAI_API_KEY:-${GEMINI_API_KEY:-}}"
+export GEMINI_API_KEY="${GEMINI_API_KEY:-${GENAI_API_KEY:-}}"
+export HF_TOKEN="${HF_TOKEN:-${HUGGING_FACE_HUB_TOKEN:-}}"
+export HUGGING_FACE_HUB_TOKEN="${HUGGING_FACE_HUB_TOKEN:-${HF_TOKEN:-}}"
 
-bash "${ROOT}/env/ensure_qwen_vllm_agent_runtime.sh" qwen-vllm-agent-runtime
+# Single 24GB GPU: one CT-Chat instance (shared by ct_vqa_tool + report_generation_tool).
+# Load it in 4-bit (~6-8GB instead of ~16GB fp16) to leave room for MedGemma slice_vqa,
+# the classifier and transient segmentation. See builder.py (is_trainable=False fix).
+export CT_CHAT_LOAD_4BIT=${CT_CHAT_LOAD_4BIT:-1}
+export CT_CHAT_LOAD_8BIT=${CT_CHAT_LOAD_8BIT:-0}
+# Reduce CUDA allocator fragmentation so CT-Chat (fp16) and the CT-CLIP/segmentation
+# tools coexist on a single 24GB GPU.
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+# Persist TotalSegmentator's nnU-Net weights on the mounted volume so they are
+# downloaded once instead of re-fetched on every (--rm) container run.
+export TOTALSEG_HOME_DIR="${TOTALSEG_HOME_DIR:-${DATA_ROOT}/totalseg}"
+if [[ "${SLICE_VQA_BACKEND}" == "gemini" && -z "${GENAI_API_KEY}" ]]; then
+  echo "[toolbox-node] WARNING: SLICE_VQA_BACKEND=gemini but GEMINI_API_KEY/GENAI_API_KEY is not set; slice_vqa_tool will fail." >&2
+fi
+if [[ "${SLICE_VQA_BACKEND}" == "medgemma" && -z "${HF_TOKEN}" ]]; then
+  echo "[toolbox-node] WARNING: SLICE_VQA_BACKEND=medgemma but HF_TOKEN is not set; MedGemma is gated and will fail to download." >&2
+fi
+
+cd "${ROOT}"
+mkdir -p "${DATA_ROOT}" "${AGENT_MODELS_ROOT}" "${OUTPUTS_ROOT}" "${TOTALSEG_HOME_DIR}"
 
 cd "${RADAGENT_ROOT}"
 
@@ -45,16 +73,18 @@ echo "[toolbox-node] using CT-Chat models root '${CT_CHAT_MODELS_ROOT}'"
 #   cpu   -> force CPU
 #   0     -> one GPU
 #   0,1   -> multi-GPU tool
+# Single-GPU layout: every GPU tool shares GPU 0. slice_vqa now runs MedGemma-4B
+# (4-bit) locally, so it needs the GPU -> 0. Set SLICE_VQA_BACKEND=gemini to free it.
 WINDOWING_TOOL_DEVICE="cpu"
 BIGGEST_SLICE_TOOL_DEVICE="cpu"
 SLICE_TOOL_DEVICE="cpu"
 SEVERAL_SLICES_TOOL_DEVICE="cpu"
-ANATOMY_SEGMENTATION_TOOL_DEVICE="3"
-EFFUSION_SEGMENTATION_TOOL_DEVICE="3"
-DISEASE_CLASSIFIER_TOOL_DEVICE="3"
-REPORT_GENERATION_TOOL_DEVICE="3"
-SLICE_VQA_TOOL_DEVICE="1"
-CT_VQA_TOOL_DEVICE="2"
+ANATOMY_SEGMENTATION_TOOL_DEVICE="0"
+EFFUSION_SEGMENTATION_TOOL_DEVICE="0"
+DISEASE_CLASSIFIER_TOOL_DEVICE="0"
+REPORT_GENERATION_TOOL_DEVICE="0"
+SLICE_VQA_TOOL_DEVICE="0"
+CT_VQA_TOOL_DEVICE="0"
 TOTALSEG_DEVICE="gpu"
 TOTALSEG_USE_FAST="0"
 WINDOWING_TOOL_PORT="7013"
@@ -118,15 +148,15 @@ write_runtime_registry() {
     "device": "${DISEASE_CLASSIFIER_TOOL_DEVICE}"
   },
   "report_generation_tool": {
-    "addr": "http://127.0.0.1:${REPORT_GENERATION_TOOL_PORT}/mcp",
-    "port": "${REPORT_GENERATION_TOOL_PORT}",
+    "addr": "http://127.0.0.1:${CT_VQA_TOOL_PORT}/mcp",
+    "port": "${CT_VQA_TOOL_PORT}",
     "env": "ctchat-tools-runtime",
-    "device": "${REPORT_GENERATION_TOOL_DEVICE}"
+    "device": "${CT_VQA_TOOL_DEVICE}"
   },
   "slice_vqa_tool": {
     "addr": "http://127.0.0.1:${SLICE_VQA_TOOL_PORT}/mcp",
     "port": "${SLICE_VQA_TOOL_PORT}",
-    "env": "qwen-vllm-agent-runtime",
+    "env": "ctchat-tools-runtime",
     "device": "${SLICE_VQA_TOOL_DEVICE}"
   },
   "ct_vqa_tool": {
@@ -223,10 +253,9 @@ trap cleanup EXIT INT TERM
 
 write_runtime_registry
 
-VLLM_USE_V1=1 VLLM_ATTENTION_BACKEND=TORCH_SDPA \
-  start_tool \
+start_tool \
   "slice_vqa_tool" \
-  "qwen-vllm-agent-runtime" \
+  "ctchat-tools-runtime" \
   "tools/slice_vqa_tool.py" \
   "${SLICE_VQA_TOOL_PORT}" \
   "${SLICE_VQA_TOOL_DEVICE}"
@@ -239,8 +268,8 @@ start_tool "biggest_slice_selection_tool" "ctchat-tools-runtime" "tools/biggest_
 start_tool "extract_slices_from_ct" "ctchat-tools-runtime" "tools/select_ct_slices.py" "${SLICE_TOOL_PORT}" "${SLICE_TOOL_DEVICE}"
 start_tool "get_several_slices_from_segmentation" "ctchat-tools-runtime" "tools/equidistant_slice_selection_seg.py" "${SEVERAL_SLICES_TOOL_PORT}" "${SEVERAL_SLICES_TOOL_DEVICE}"
 
-start_tool "report_generation_tool" "ctchat-tools-runtime" "tools/report_generator.py" "${REPORT_GENERATION_TOOL_PORT}" "${REPORT_GENERATION_TOOL_DEVICE}"
-wait_for_port "127.0.0.1" "${REPORT_GENERATION_TOOL_PORT}" "report_generation_tool" "${TOOL_START_TIMEOUT_SECONDS}"
+# report_generation_tool is served by ct_chat.py (same shared CT-Chat model as
+# ct_vqa_tool on ${CT_VQA_TOOL_PORT}); no separate process/model is launched.
 
 start_tool "disease_classifier_tool" "ctclip-runtime" "tools/disease_classifier.py" "${DISEASE_CLASSIFIER_TOOL_PORT}" "${DISEASE_CLASSIFIER_TOOL_DEVICE}"
 wait_for_port "127.0.0.1" "${DISEASE_CLASSIFIER_TOOL_PORT}" "disease_classifier_tool" "${TOOL_START_TIMEOUT_SECONDS}"

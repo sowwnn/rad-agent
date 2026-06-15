@@ -1,0 +1,14 @@
+# Secrets — never commit
+secrets.env
+.env
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Local runtime data / outputs
+minimal_inference/tmp_3d_radagent/

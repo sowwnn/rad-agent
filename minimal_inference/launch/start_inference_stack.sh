@@ -8,7 +8,9 @@ MAMBA_ROOT_PREFIX="/opt/micromamba"
 TOOLS_RUNTIME_PYTHON="${MAMBA_ROOT_PREFIX}/envs/ctchat-tools-runtime/bin/python"
 TOOLS_RUNTIME_PATH="${MAMBA_ROOT_PREFIX}/envs/ctchat-tools-runtime/bin:/opt/micromamba/bin:/usr/local/bin:${PATH}"
 PYTHONPATH_RUNTIME="${ROOT}:${RADAGENT_ROOT}"
-DATA_ROOT="${ROOT}/tmp_3d_radagent/local_data"
+# Must match DATA_ROOT in start_tool_node_simple.sh so the toolbox proxy finds the
+# tool_server_registry.json that the tool node writes.
+DATA_ROOT="${RADAGENT_MINIMAL_DATA_ROOT:-/data/local_data}"
 SERVICE_START_TIMEOUT_SECONDS="3600"
 
 cd "${ROOT}"
@@ -77,10 +79,15 @@ wait_for_port() {
 
 trap cleanup EXIT INT TERM
 
-bash "${ROOT}/env/ensure_qwen_vllm_agent_runtime.sh" qwen-vllm-agent-runtime
-
-start_bg bash "${ROOT}/launch/serve_ct_agent.sh"
-wait_for_port "127.0.0.1" "8000" "ct-agent server" "${SERVICE_START_TIMEOUT_SECONDS}"
+# The orchestrator can run either as a local vLLM server (SERVE_LOCAL_CT_AGENT=1) or
+# via an external OpenAI-compatible API (e.g. Gemini). When using an external API we
+# skip the local server entirely so it does not occupy GPU 0.
+if [[ "${SERVE_LOCAL_CT_AGENT:-0}" == "1" ]]; then
+  start_bg bash "${ROOT}/launch/serve_ct_agent.sh"
+  wait_for_port "127.0.0.1" "8000" "ct-agent server" "${SERVICE_START_TIMEOUT_SECONDS}"
+else
+  echo "[minimal-inference] SERVE_LOCAL_CT_AGENT != 1 -> skipping local CT agent server (orchestrator served by external API)"
+fi
 
 start_bg bash "${ROOT}/launch/start_tool_node_simple.sh"
 wait_for_port "127.0.0.1" "7012" "toolbox GPU services" "${SERVICE_START_TIMEOUT_SECONDS}"

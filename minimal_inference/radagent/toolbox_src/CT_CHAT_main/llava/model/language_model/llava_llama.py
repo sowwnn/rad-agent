@@ -103,7 +103,7 @@ class LlavaLlamaForCausalLM(LlamaForCausalLM, LlavaMetaForCausalLM):
             )
         # print('Input ids', input_ids)
         # print('Input embeds', inputs_embeds)
-        if inputs_embeds is not None:
+        if inputs_embeds is not None and torch.is_grad_enabled():
             inputs_embeds.requires_grad_(True)
         return super().forward(
             input_ids=input_ids,

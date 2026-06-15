@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import List
 from constants_and_path_utils import PRECOMPUTED_SEG
-from tools.effusion_segmentation_tool import run_totalsegmentator
+from tools.effusion_segmentation_tool import run_totalsegmentator as _run_ts
 
 available_organs = [
     "spleen",
@@ -45,8 +45,7 @@ available_organs = [
     # "iliac_vena_right",
 ]
 
-def anatomy_segmentation(ct_path, out_dir, organs):
-    args = ["-ta", "total"]
+def anatomy_segmentation(ct_path, out_dir, organs, device="cpu"):
     error = None
     out_dir = Path(out_dir)
     for o in organs:
@@ -57,9 +56,8 @@ def anatomy_segmentation(ct_path, out_dir, organs):
     if error is not None:
         return error
     target_paths = [out_dir / f"{o}.nii.gz" for o in organs]
-    args += ["--roi_subset"] + organs
     if not all([p.exists() for p in target_paths]):
-        run_totalsegmentator(ct_path, out_dir, args)
+        _run_ts(ct_path, out_dir, task="total", roi_subset=organs, device=device)
     return f"List of saved segmentation files: {[str(p) for p in target_paths]}"
 
 
